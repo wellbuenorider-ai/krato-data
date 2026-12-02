@@ -39,7 +39,7 @@ OUT = "data/movers.json"
 
 def fetch(key):
     asins = ",".join(p[0] for p in PRODUCTS)
-    url = f"https://api.keepa.com/product?key={key}&domain=2&stats=1&history=0&asin={asins}"
+    url = f"https://api.keepa.com/product?key={key}&domain=2&stats=1&history=1&days=32&asin={asins}"
     req = urllib.request.Request(url, headers={"Accept-Encoding": "gzip", "User-Agent": "krato-data"})
     with urllib.request.urlopen(req, timeout=60) as r:
         raw = r.read()
@@ -48,6 +48,28 @@ def fetch(key):
     except OSError:
         pass
     return json.loads(raw)
+
+
+KEEPA_EPOCH_MIN = 21564000  # keepa minutes -> unix minutes offset
+DAYS = 30
+
+
+def kdate(t):
+    return datetime.datetime.fromtimestamp((t + KEEPA_EPOCH_MIN) * 60, datetime.timezone.utc).date()
+
+
+def daily(series, step, days):
+    """Turn a Keepa csv series into one value per day (last value seen by the end of each day)."""
+    if not series:
+        return [None] * len(days)
+    pts = [(kdate(series[i]), series[i + 1]) for i in range(0, len(series) - 1, step)]
+    out, j, cur = [], 0, None
+    for d in days:
+        while j < len(pts) and pts[j][0] <= d:
+            cur = pts[j][1]
+            j += 1
+        out.append(cur if isinstance(cur, int) and cur > 0 else None)
+    return out
 
 
 def main():
@@ -64,10 +86,20 @@ def main():
         bb = st.get("buyBoxPrice")
         price = bb if isinstance(bb, int) and bb > 0 else (cur[1] if len(cur) > 1 else -1)
         rank = cur[3] if len(cur) > 3 else -1
-        found[p.get("asin")] = (
-            round(price / 100, 2) if isinstance(price, int) and price > 0 else None,
-            rank if isinstance(rank, int) and rank > 0 else None,
-        )
+        csv = p.get("csv") or []
+        today_d = datetime.datetime.now(datetime.timezone.utc).date()
+        days = [today_d - datetime.timedelta(days=DAYS - 1 - k) for k in range(DAYS)]
+        hr = daily(csv[3] if len(csv) > 3 else None, 2, days)
+        bb = csv[18] if len(csv) > 18 and csv[18] else None
+        hp = daily(bb, 3, days) if bb else daily(csv[1] if len(csv) > 1 else None, 2, days)
+        p_now = round(price / 100, 2) if isinstance(price, int) and price > 0 else None
+        r_now = rank if isinstance(rank, int) and rank > 0 else None
+        hp = [round(v / 100, 2) if v else None for v in hp]
+        if r_now:
+            hr[-1] = r_now
+        if p_now:
+            hp[-1] = p_now
+        found[p.get("asin")] = (p_now, r_now, hp, hr)
 
     today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
     prev = {}
@@ -85,15 +117,18 @@ def main():
 
     items = []
     for asin, niche, name in PRODUCTS:
-        p, r = found.get(asin, (None, None))
-        pp, pr = prev.get(asin, (None, None))
-        items.append({"a": asin, "n": name, "niche": niche, "p": p, "r": r, "pp": pp, "pr": pr})
+        p, r, hp, hr = found.get(asin, (None, None, [], []))
+        # yesterday's close from Keepa history; fall back to our own previous file
+        pp = hp[-2] if len(hp) > 1 and hp[-2] else prev.get(asin, (None, None))[0]
+        pr = hr[-2] if len(hr) > 1 and hr[-2] else prev.get(asin, (None, None))[1]
+        items.append({"a": asin, "n": name, "niche": niche, "p": p, "r": r, "pp": pp, "pr": pr, "hp": hp, "hr": hr})
 
     out = {
         "source": "Amazon.co.uk via Keepa",
         "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="minutes"),
         "date": today,
-        "prevDate": prev_date,
+        "prevDate": (datetime.date.fromisoformat(today) - datetime.timedelta(days=1)).isoformat(),
+        "histStart": (datetime.date.fromisoformat(today) - datetime.timedelta(days=DAYS - 1)).isoformat(),
         "items": items,
     }
     os.makedirs("data", exist_ok=True)
